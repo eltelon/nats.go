@@ -565,6 +565,11 @@ type Conn struct {
 	rqch          chan struct{}
 	ws            bool // true if a websocket connection
 
+	// Priority return worker state (protected by mu).
+	prwStop      chan struct{}
+	prwSrv       *srv      // one-shot preferred destination for the next reconnect
+	prwLastForce time.Time // last forced switch, for failback backoff
+
 	// New style response handler
 	respSub       string               // The wildcard subject
 	respSubPrefix string               // the wildcard prefix including trailing .
@@ -1800,16 +1805,23 @@ func (nc *Conn) selectNextServer() (*srv, error) {
 }
 
 // This function is used to select the next server to connect to.
+// The selection is sequential and bounded: if every server in the pool
+// has exhausted its reconnect attempts, ErrNoServers is returned
+// (an empty pool also yields ErrNoServers).
 func (nc *Conn) selectNextServerByIndex(i int) (*srv, error) {
-	nextIndex := (i) % len(nc.srvPool)
-	nextServer := nc.srvPool[nextIndex]
-	maxReconnect := nc.Opts.MaxReconnect
-	if maxReconnect >= 0 && nextServer.reconnects >= maxReconnect {
-		return nc.selectNextServerByIndex(i + 1)
+	if len(nc.srvPool) <= 0 {
+		return nil, ErrNoServers
 	}
-	// Actualizar el índice de selección
-	nc.current = nextServer
-	return nextServer, nil
+	maxReconnect := nc.Opts.MaxReconnect
+	for attempts := 0; attempts < len(nc.srvPool); attempts++ {
+		nextServer := nc.srvPool[(i+attempts)%len(nc.srvPool)]
+		if maxReconnect < 0 || nextServer.reconnects < maxReconnect {
+			// Actualizar el índice de selección
+			nc.current = nextServer
+			return nextServer, nil
+		}
+	}
+	return nil, ErrNoServers
 }
 
 // Will assign the correct server to nc.current
@@ -1903,36 +1915,53 @@ func hostIsIP(u *url.URL) bool {
 	return net.ParseIP(u.Hostname()) != nil
 }
 
-// addURLToPool adds an entry to the server pool
-func (nc *Conn) addURLToPool(sURL string, implicit, saveTLSName bool) error {
+// parseServerURL parses sURL into a *url.URL, adding defScheme when the
+// URL has no scheme and making the port explicit (using the scheme's
+// default port) when missing. The port is managed on u.Host so user
+// info, path and query are preserved and IPv6 hosts stay valid.
+func parseServerURL(sURL, defScheme string) (*url.URL, error) {
 	if !strings.Contains(sURL, "://") {
-		sURL = fmt.Sprintf("%s://%s", nc.connScheme(), sURL)
+		sURL = fmt.Sprintf("%s://%s", defScheme, sURL)
 	}
-	var (
-		u   *url.URL
-		err error
-	)
-	for i := 0; i < 2; i++ {
-		u, err = url.Parse(sURL)
-		if err != nil {
-			return err
-		}
-		if u.Port() != "" {
-			break
-		}
-		// In case given URL is of the form "localhost:", just add
-		// the port number at the end, otherwise, add ":4222".
-		if sURL[len(sURL)-1] != ':' {
-			sURL += ":"
-		}
+	u, err := url.Parse(sURL)
+	if err != nil {
+		return nil, err
+	}
+	if u.Port() == "" {
+		var port string
 		switch u.Scheme {
 		case wsScheme:
-			sURL += defaultWSPortString
+			port = defaultWSPortString
 		case wsSchemeTLS:
-			sURL += defaultWSSPortString
+			port = defaultWSSPortString
 		default:
-			sURL += defaultPortString
+			port = defaultPortString
 		}
+		u.Host = net.JoinHostPort(u.Hostname(), port)
+	}
+	return u, nil
+}
+
+// serverTransportKey returns a comparable transport identity for a
+// server URL: websocket (ws/wss) vs plain TCP, casefolded hostname and
+// port; the escaped path is included for websockets only.
+func serverTransportKey(u *url.URL) string {
+	host := strings.ToLower(u.Hostname()) + "|" + u.Port()
+	switch u.Scheme {
+	case wsScheme:
+		return "ws|" + host + "|" + u.EscapedPath()
+	case wsSchemeTLS:
+		return "wss|" + host + "|" + u.EscapedPath()
+	default:
+		return "tcp|" + host
+	}
+}
+
+// addURLToPool adds an entry to the server pool
+func (nc *Conn) addURLToPool(sURL string, implicit, saveTLSName bool) error {
+	u, err := parseServerURL(sURL, nc.connScheme())
+	if err != nil {
+		return err
 	}
 
 	isWS := isWebsocketScheme(u)
@@ -2307,7 +2336,12 @@ func (nc *Conn) waitForExits() {
 func (nc *Conn) ForceReconnect() error {
 	nc.mu.Lock()
 	defer nc.mu.Unlock()
+	return nc.forceReconnectLocked()
+}
 
+// forceReconnectLocked is the lock-held implementation of ForceReconnect.
+// Connection lock is held on entry.
+func (nc *Conn) forceReconnectLocked() error {
 	if nc.isClosed() {
 		return ErrConnectionClosed
 	}
@@ -2904,46 +2938,217 @@ func (nc *Conn) stopPingTimer() {
 	}
 }
 
-func (nc *Conn) tryPriorityServerReconnect() {
-	fmt.Println("tryPriorityServerReconnect init")
-	for {
+// priorityPollInterval is the cancelable wait between priority probing
+// rounds.
+const priorityPollInterval = 10 * time.Second
 
-		nnc, err := ReconnectToBase(nc.Opts)
-		if err == nil {
-			// Bloquear el nuevo nc para sincronizar la transición
-			err := nc.ForceReconnect()
-			if err == nil {
-				fmt.Println("ReconnectToBase exitoso")
-				return
-			}
-
-			fmt.Println("ForceReconnect err", err)
-			nnc.Close()
+// isPrioritySrvLocked reports whether s refers to one of the configured
+// priority servers, comparing transport identity (websocket vs plain
+// TCP, casefolded hostname, port and path), not raw URL strings.
+// Connection lock is held on entry.
+func (nc *Conn) isPrioritySrvLocked(s *srv) bool {
+	if s == nil || s.url == nil {
+		return false
+	}
+	key := serverTransportKey(s.url)
+	for _, ps := range nc.Opts.PriorityServers {
+		if u, err := parseServerURL(ps, nc.connScheme()); err == nil &&
+			serverTransportKey(u) == key {
+			return true
 		}
+	}
+	return false
+}
 
-		fmt.Println("ReconnectToBase err", err)
-		// If we are here, we have tried all servers in PriorityServers
-		// and none of them were available. Wait before trying again.
-		time.Sleep(10 * time.Second) // Esperar antes de intentar de nuevo
+// findPoolSrvLocked returns the pool entry matching the given transport
+// key, or nil if there is none.
+// Connection lock is held on entry.
+func (nc *Conn) findPoolSrvLocked(key string) *srv {
+	for _, s := range nc.srvPool {
+		if s != nil && s.url != nil && serverTransportKey(s.url) == key {
+			return s
+		}
+	}
+	return nil
+}
+
+// srvInPoolLocked reports whether s is a member of the server pool.
+// Connection lock is held on entry.
+func (nc *Conn) srvInPoolLocked(s *srv) bool {
+	for _, p := range nc.srvPool {
+		if p == s {
+			return true
+		}
+	}
+	return false
+}
+
+// probePriorityServer verifies that the given server URL accepts
+// connections. The probe is a throwaway connection with all event
+// callbacks disabled and no auto-reconnect (Alfred relies on a fatal
+// ClosedHandler); auth and transport options are preserved. It is
+// closed on every path and returns nil only if the chosen endpoint
+// itself accepted the connection (INFO-discovered endpoints are not
+// accepted as a valid answer).
+func (nc *Conn) probePriorityServer(sURL string) error {
+	nc.mu.RLock()
+	opts := nc.Opts
+	defScheme := nc.connScheme()
+	nc.mu.RUnlock()
+
+	u, err := parseServerURL(sURL, defScheme)
+	if err != nil {
+		return err
+	}
+	key := serverTransportKey(u)
+
+	opts.Url = _EMPTY_
+	opts.Servers = []string{u.String()}
+	opts.PriorityServers = nil
+	opts.CheckPriorityServers = false
+	opts.AllowReconnect = false
+	opts.RetryOnFailedConnect = false
+	opts.ClosedCB = nil
+	opts.ReconnectedCB = nil
+	opts.ConnectedCB = nil
+	opts.DisconnectedCB = nil
+	opts.DisconnectedErrCB = nil
+	opts.DiscoveredServersCB = nil
+	opts.LameDuckModeHandler = nil
+	opts.CustomReconnectDelayCB = nil
+	opts.AsyncErrorCB = nil
+
+	nnc, err := opts.Connect()
+	if err != nil {
+		return err
+	}
+	defer nnc.Close()
+
+	// The probe must land on the chosen endpoint: discovered URLs must
+	// not mask a failing destination.
+	nnc.mu.RLock()
+	cur := nnc.current
+	nnc.mu.RUnlock()
+	if cur == nil || cur.url == nil || serverTransportKey(cur.url) != key {
+		return ErrNoServers
+	}
+	return nil
+}
+
+// stopPriorityWorkerLocked cancels the priority return worker, if any.
+// Connection lock is held on entry.
+func (nc *Conn) stopPriorityWorkerLocked() {
+	if nc.prwStop != nil {
+		close(nc.prwStop)
+		nc.prwStop = nil
 	}
 }
 
-func (nc *Conn) checkPriorityServer(url string) {
-	url = "nats://" + url
+// startPriorityWorkerLocked ensures at most one priority return worker
+// is running for this connection.
+// Connection lock is held on entry.
+func (nc *Conn) startPriorityWorkerLocked() {
+	if nc.prwStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	nc.prwStop = stop
+	go nc.tryPriorityServerReconnect(stop)
+}
 
-	// Check if this server is in BaseUrls
-	isPriorityServer := false
-	for _, s := range nc.Opts.PriorityServers {
-		if s == url {
-			isPriorityServer = true
+// tryPriorityServerReconnect is the single cancelable worker that polls
+// the priority servers while the connection is served by a non-priority
+// server. When a priority server answers the probe, it revalidates the
+// connection state and forces a reconnect under a single lock hold; the
+// first attempt targets the probed pool entry (nc.prwSrv) and, on
+// failure, doReconnect falls back to the normal traversal. ForceReconnect
+// interrupts in-flight requests: transparent migration is not guaranteed.
+func (nc *Conn) tryPriorityServerReconnect(stop chan struct{}) {
+	defer func() {
+		nc.mu.Lock()
+		if nc.prwStop == stop {
+			nc.prwStop = nil
+		}
+		nc.mu.Unlock()
+	}()
+
+	// If we recently forced a switch (destination flapping), back off
+	// to avoid a busy failback loop.
+	nc.mu.RLock()
+	last := nc.prwLastForce
+	nc.mu.RUnlock()
+	if d := priorityPollInterval - time.Since(last); d > 0 {
+		select {
+		case <-stop:
+			return
+		case <-time.After(d):
 		}
 	}
-	if !isPriorityServer {
-		fmt.Println("Este nodo NO es principal")
-		go nc.tryPriorityServerReconnect()
-	} else {
-		fmt.Println("Este nodo es principal")
+
+	for {
+		nc.mu.RLock()
+		closed := nc.isClosed()
+		nc.mu.RUnlock()
+		if closed {
+			return
+		}
+
+		for _, ps := range nc.Opts.PriorityServers {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := nc.probePriorityServer(ps); err != nil {
+				continue
+			}
+
+			nc.mu.Lock()
+			if nc.prwStop != stop || nc.status != CONNECTED ||
+				nc.current == nil || nc.isPrioritySrvLocked(nc.current) {
+				// Canceled, or reconnected by another path: nothing to do.
+				nc.mu.Unlock()
+				return
+			}
+			u, err := parseServerURL(ps, nc.connScheme())
+			var dest *srv
+			if err == nil {
+				dest = nc.findPoolSrvLocked(serverTransportKey(u))
+			}
+			if dest == nil {
+				// No valid destination in the pool: do not force.
+				nc.mu.Unlock()
+				continue
+			}
+			nc.prwSrv = dest
+			nc.prwLastForce = time.Now()
+			nc.forceReconnectLocked()
+			nc.mu.Unlock()
+			return
+		}
+
+		select {
+		case <-stop:
+			return
+		case <-time.After(priorityPollInterval):
+		}
 	}
+}
+
+// checkPriorityServer arms the priority return worker when the server we
+// are connected to is not a priority server, and cancels it otherwise.
+func (nc *Conn) checkPriorityServer() {
+	nc.mu.Lock()
+	defer nc.mu.Unlock()
+
+	if !nc.Opts.CheckPriorityServers || nc.isClosed() || nc.status != CONNECTED {
+		return
+	}
+	if nc.isPrioritySrvLocked(nc.current) {
+		nc.stopPriorityWorkerLocked()
+		return
+	}
+	nc.startPriorityWorkerLocked()
 }
 
 // Try to reconnect using the option parameters.
@@ -2982,6 +3187,11 @@ func (nc *Conn) doReconnect(err error, forceReconnect bool) {
 	// Counter that is increased when the whole list of servers has been tried.
 	var wlf int
 
+	// One-shot preferred destination (set by the priority return
+	// worker): tried first, then the normal traversal resumes.
+	preferred := nc.prwSrv
+	nc.prwSrv = nil
+
 	var jitter time.Duration
 	var rw time.Duration
 	// If a custom reconnect delay handler is set, this takes precedence.
@@ -3001,11 +3211,19 @@ func (nc *Conn) doReconnect(err error, forceReconnect bool) {
 
 	for i := 0; len(nc.srvPool) > 0; {
 
-		cur, err := nc.selectNextServerByType(i)
-		if err != nil {
-			nc.err = err
-			break
+		var cur *srv
+		var err error
+		if preferred != nil && nc.srvInPoolLocked(preferred) {
+			cur = preferred
+			nc.current = cur
+		} else {
+			cur, err = nc.selectNextServerByType(i)
+			if err != nil {
+				nc.err = err
+				break
+			}
 		}
+		preferred = nil
 		//fmt.Println("Vamos a intentar reconectar a la ip: ", cur.url.Host)
 
 		doSleep := i+1 >= len(nc.srvPool) && !forceReconnect
@@ -3131,8 +3349,7 @@ func (nc *Conn) doReconnect(err error, forceReconnect bool) {
 		nc.Flush()
 
 		if nc.Opts.CheckPriorityServers {
-			fmt.Println("se va a verificar si la ip es de un nodo principal", cur.url.Host)
-			nc.checkPriorityServer(cur.url.Host)
+			nc.checkPriorityServer()
 		}
 
 		return
@@ -5463,6 +5680,9 @@ func (nc *Conn) close(status Status, doCBs bool, err error) {
 	}
 	nc.status = CLOSED
 
+	// Cancel the priority return worker, if running.
+	nc.stopPriorityWorkerLocked()
+
 	// Kick the Go routines so they fall out.
 	nc.kickFlusher()
 
@@ -5967,6 +6187,10 @@ Loop:
 func (nc *Conn) changeConnStatus(status Status) {
 	if nc == nil {
 		return
+	}
+	// Leaving CONNECTED invalidates the priority return worker.
+	if nc.status == CONNECTED && status != CONNECTED {
+		nc.stopPriorityWorkerLocked()
 	}
 	nc.sendStatusEvent(status)
 	nc.status = status
