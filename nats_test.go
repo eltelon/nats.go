@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -372,6 +373,56 @@ func TestServersRandomize(t *testing.T) {
 	}
 	if clientServers[0] != DefaultURL {
 		t.Fatalf("Options.Url should be first in the array, got %v", clientServers[0])
+	}
+}
+
+func TestPriorityServerIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		configured, connected string
+		match                 bool
+	}{
+		{"EXAMPLE.test", "nats://example.test:4222", true},
+		{"nats://user:pass@example.test/", "nats://example.test:4222", true},
+		{"nats://[::1]", "nats://[::1]:4222", true},
+		{"wss://example.test/nats", "wss://example.test:443/nats", true},
+		{"wss://example.test/nats", "wss://example.test:443/other", false},
+		{"ws://example.test:443/nats", "wss://example.test:443/nats", false},
+		{"nats://example.test:4223", "nats://example.test:4222", false},
+	} {
+		u, err := url.Parse(tc.connected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nc := &Conn{Opts: Options{PriorityServers: []string{tc.configured}}}
+		if got := nc.isPrioritySrvLocked(&srv{url: u}); got != tc.match {
+			t.Errorf("configured %q, connected %q: got match=%v, want %v", tc.configured, tc.connected, got, tc.match)
+		}
+		nc.Opts.Servers = nc.Opts.PriorityServers
+		if err := nc.setupServerPool(); err != nil {
+			t.Fatal(err)
+		}
+		if !nc.isPrioritySrvLocked(nc.current) {
+			t.Errorf("configured priority %q does not match its own pool entry %q", tc.configured, nc.current.url)
+		}
+	}
+}
+
+func TestSequentialReconnectExhaustedPool(t *testing.T) {
+	nc := &Conn{Opts: GetDefaultOptions()}
+	nc.Opts.ReconnectType = "sequential"
+	nc.Opts.MaxReconnect = 1
+	first, second := &srv{reconnects: 1}, &srv{}
+	nc.srvPool = []*srv{first, second}
+	if got, err := nc.selectNextServerByType(0); err != nil || got != second {
+		t.Fatalf("expected the remaining eligible server, got %p, %v", got, err)
+	}
+	second.reconnects++
+	if got, err := nc.selectNextServerByType(0); got != nil || err != ErrNoServers {
+		t.Fatalf("exhausted pool: got %p, %v", got, err)
+	}
+	nc.srvPool = nil
+	if got, err := nc.selectNextServerByType(0); got != nil || err != ErrNoServers {
+		t.Fatalf("empty pool: got %p, %v", got, err)
 	}
 }
 

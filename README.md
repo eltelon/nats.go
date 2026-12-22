@@ -302,6 +302,14 @@ nc2.Publish("foo", []byte("Hello World!"));
 
 ## Clustered Usage
 
+**Priority servers (Eltelón fork).** With `nats.PriorityServers()`, the URLs
+passed to `nats.Connect` are the preferred servers. After reconnecting to a
+non-preferred server, the client checks whether a preferred server is
+reachable. If so, it reconnects the application connection, trying that
+endpoint first. This switch can interrupt in-flight requests. A JetStream
+or KV request timeout on an otherwise connected client does not trigger a
+switch or replay the failed request.
+
 ```go
 
 var servers = "nats://localhost:1222, nats://localhost:1223, nats://localhost:1224"

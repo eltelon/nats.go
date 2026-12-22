@@ -34,6 +34,149 @@ func startReconnectServer(t *testing.T) *server.Server {
 	return RunServerOnPort(TEST_PORT)
 }
 
+func TestPriorityReconnectReturnsToProbedServer(t *testing.T) {
+	fallback := RunServerOnPort(-1)
+	defer fallback.Shutdown()
+	primary := RunServerOnPort(-1)
+	defer primary.Shutdown()
+
+	// Keep the fallback first in the sequential pool. An untargeted
+	// ForceReconnect would just connect to it again.
+	opts := nats.GetDefaultOptions()
+	opts.Url = ""
+	opts.Servers = []string{fallback.ClientURL(), primary.ClientURL()}
+	primaryURL, err := url.Parse(primary.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.PriorityServers = []string{primaryURL.Host} // no scheme
+	opts.CheckPriorityServers = true
+	opts.ReconnectType = "sequential"
+	opts.NoRandomize = true
+	opts.ReconnectWait = 10 * time.Millisecond
+	var opened, closed int32
+	opts.ConnectedCB = func(*nats.Conn) { atomic.AddInt32(&opened, 1) }
+	opts.ClosedCB = func(*nats.Conn) { atomic.AddInt32(&closed, 1) }
+
+	nc, err := opts.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	if nc.ConnectedUrl() != fallback.ClientURL() {
+		t.Fatalf("expected fallback at start, got %q", nc.ConnectedUrl())
+	}
+	for cycle := uint64(1); cycle <= 2; cycle++ {
+		if err := nc.ForceReconnect(); err != nil {
+			t.Fatal(err)
+		}
+		// A second switch on the same connection is rate limited.
+		checkFor(t, 15*time.Second, 10*time.Millisecond, func() error {
+			if nc.Stats().Reconnects != 2*cycle || nc.ConnectedUrl() != primary.ClientURL() || primary.NumClients() != 1 || fallback.NumClients() != 0 {
+				return fmt.Errorf("after %d reconnects: connected to %q; primary has %d clients, fallback has %d",
+					nc.Stats().Reconnects, nc.ConnectedUrl(), primary.NumClients(), fallback.NumClients())
+			}
+			return nil
+		})
+	}
+	nc.Close()
+	checkFor(t, time.Second, 10*time.Millisecond, func() error {
+		o, c := atomic.LoadInt32(&opened), atomic.LoadInt32(&closed)
+		if primary.NumClients() != 0 || o != 1 || c != 1 {
+			return fmt.Errorf("after close: %d primary clients, %d connect callbacks, %d close callbacks",
+				primary.NumClients(), o, c)
+		}
+		return nil
+	})
+}
+
+type priorityDialFunc func(string, string) (net.Conn, error)
+
+func (f priorityDialFunc) Dial(network, addr string) (net.Conn, error) { return f(network, addr) }
+
+func TestPriorityReconnectFallbackAfterSuccessfulProbe(t *testing.T) {
+	first := RunServerOnPort(-1)
+	defer first.Shutdown()
+	fallback := RunServerOnPort(-1)
+	defer fallback.Shutdown()
+	primary := RunServerOnPort(-1)
+	defer primary.Shutdown()
+	target, err := url.Parse(primary.ClientURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := nats.GetDefaultOptions()
+	opts.Url = ""
+	opts.Servers = []string{first.ClientURL(), fallback.ClientURL(), primary.ClientURL()}
+	opts.PriorityServers = []string{primary.ClientURL()}
+	opts.NoRandomize = true
+	opts.CheckPriorityServers = true
+	opts.ReconnectWait = 10 * time.Millisecond
+	var dials int32
+	opts.CustomDialer = priorityDialFunc(func(network, addr string) (net.Conn, error) {
+		// Let the probe succeed but reject subsequent connections to that
+		// endpoint. Other servers remain available throughout the test.
+		if addr == target.Host && atomic.AddInt32(&dials, 1) > 1 {
+			return nil, errors.New("priority endpoint unavailable")
+		}
+		return net.DialTimeout(network, addr, time.Second)
+	})
+	nc, err := opts.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	first.Shutdown()
+	checkFor(t, 4*time.Second, 10*time.Millisecond, func() error {
+		if atomic.LoadInt32(&dials) < 2 || nc.ConnectedUrl() != fallback.ClientURL() {
+			return fmt.Errorf("priority dials: %d, connected to %q", atomic.LoadInt32(&dials), nc.ConnectedUrl())
+		}
+		return nc.FlushTimeout(time.Second)
+	})
+}
+
+func TestPriorityReconnectCloseDuringProbe(t *testing.T) {
+	fallback := RunServerOnPort(-1)
+	defer fallback.Shutdown()
+	// Accept the probe but do not complete its handshake until after Close.
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	target := "nats://" + ln.Addr().String()
+	opts := nats.GetDefaultOptions()
+	opts.Url = ""
+	opts.Servers = []string{fallback.ClientURL(), target}
+	opts.PriorityServers = []string{target}
+	opts.CheckPriorityServers = true
+	opts.ReconnectType = "sequential"
+	opts.NoRandomize = true
+	opts.Timeout = 250 * time.Millisecond
+	nc, err := opts.Connect()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nc.Close()
+	if err := nc.ForceReconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ln.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	probe, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("expected priority probe: %v", err)
+	}
+	nc.Close()
+	probe.Close()
+	if !nc.IsClosed() {
+		t.Fatal("priority probe must not reopen a closed connection")
+	}
+	// The package's goleak check also verifies the worker exits instead
+	// of sleeping until the next priority check.
+}
+
 func TestReconnectTotalTime(t *testing.T) {
 	opts := nats.GetDefaultOptions()
 	totalReconnectTime := time.Duration(opts.MaxReconnect) * opts.ReconnectWait
